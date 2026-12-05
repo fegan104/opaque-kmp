@@ -32,8 +32,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      # The configuration cache is only saved and restored with an encryption key, since its
+      # entries can hold secrets. Without the GRADLE_ENCRYPTION_KEY secret it is skipped.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+      # Caches downloaded crates and compiled dependencies in library/target, per job since each
+      # compiles for other targets. Keyed on Cargo.lock and the Rust version.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: library -> target
+          key: ${{ matrix.target }}
 
       - name: Run test target
         run: ./gradlew ${{ matrix.target }}
