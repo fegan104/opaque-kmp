@@ -9,253 +9,264 @@ import kotlin.test.assertTrue
 
 class OpaqueTests {
 
-    private val password = "correct-horse-battery-staple".encodeToByteArray()
-    private val credentialId = "alice@example.com".encodeToByteArray()
-
-    private class Identity(
-        val client: ByteArray? = null,
-        val server: ByteArray? = null,
-        val context: ByteArray? = null,
-    )
+    private val passwordText = "correct-horse-battery-staple"
+    private fun password() = Password.of(passwordText)
+    private val id = CredentialIdentifier.of("alice@example.com")
 
     private fun register(
-        serverSetup: OpaqueServerSetup,
-        password: ByteArray,
-        identity: Identity = Identity(),
-    ): Pair<ByteArray, ByteArray> {
-        val start = clientRegistrationStart(password)
-        val response = serverSetup.registrationStart(start.request, credentialId)
-        val finish = start.state.finish(response, identity.client, identity.server)
-        return serverSetup.registrationFinish(finish.upload) to finish.exportKey.bytes()
+        server: OpaqueServer,
+        password: Password = password(),
+        identities: OpaqueIdentities = OpaqueIdentities(),
+    ): Pair<PasswordFile, ByteArray> {
+        val registration = OpaqueClient.startRegistration(password)
+        val response = server.startRegistration(registration.request, id)
+        val result = registration.finish(response, identities)
+        return server.finishRegistration(result.upload) to result.exportKey.bytes()
     }
 
-    private class LoginResult(
-        val client: ClientLoginFinishOutput,
-        val serverState: ServerLoginState,
-    )
+    private class Login(val client: LoginResult, val server: ServerLogin)
 
-    private fun clientLogin(
-        serverSetup: OpaqueServerSetup,
-        passwordFile: ByteArray?,
-        password: ByteArray,
-        clientSide: Identity = Identity(),
-        serverSide: Identity = clientSide,
-    ): LoginResult {
-        val start = clientLoginStart(password)
-        val serverStart = serverSetup.loginStart(
-            passwordFile = passwordFile,
-            credentialRequest = start.credentialRequest,
-            credentialIdentifier = credentialId,
-            clientIdentity = serverSide.client,
-            serverIdentity = serverSide.server,
-            context = serverSide.context,
-        )
-        val finish = start.state.finish(
-            credentialResponse = serverStart.credentialResponse,
-            clientIdentity = clientSide.client,
-            serverIdentity = clientSide.server,
-            context = clientSide.context,
-        )
-        return LoginResult(finish, serverStart.state)
+    private fun login(
+        server: OpaqueServer,
+        passwordFile: PasswordFile?,
+        password: Password = password(),
+        clientIdentities: OpaqueIdentities = OpaqueIdentities(),
+        clientContext: LoginContext? = null,
+        serverIdentities: OpaqueIdentities = clientIdentities,
+        serverContext: LoginContext? = clientContext,
+    ): Login {
+        val login = OpaqueClient.startLogin(password)
+        val serverLogin = server.startLogin(passwordFile, login.request, id, serverIdentities, serverContext)
+        return Login(login.finish(serverLogin.response, clientIdentities, clientContext), serverLogin)
     }
+
+    private fun Login.serverKey() = server.finish(client.finalization)
 
     @Test
     fun registrationAndLoginDeriveMatchingKeys() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, registrationExportKey) = register(serverSetup, password)
+        val server = OpaqueServer.generate()
+        val (passwordFile, registrationExportKey) = register(server)
 
-        val login = clientLogin(serverSetup, passwordFile, password)
-        val server = login.serverState.finish(login.client.credentialFinalization)
+        val login = login(server, passwordFile)
 
-        assertContentEquals(login.client.sessionKey.bytes(), server.sessionKey.bytes())
+        assertTrue(login.client.sessionKey.constantTimeEquals(login.serverKey()))
         assertContentEquals(registrationExportKey, login.client.exportKey.bytes())
-        assertFalse(login.client.toString().contains(login.client.sessionKey.bytes().contentToString()))
+        assertFailsWith<OpaqueException.AlreadyUsed> { login.serverKey() }
+    }
 
-        assertFailsWith<ExportedOpaqueException.InvalidState> {
-            login.serverState.finish(login.client.credentialFinalization)
-        }
+    @Test
+    fun secretsAreRedactedInToString() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+        val login = login(server, passwordFile)
+
+        assertEquals("SecretKey(***)", login.client.sessionKey.toString())
+        assertEquals("Password(***)", password().toString())
+        assertEquals("ServerKeys(***)", server.keys().toString())
+    }
+
+    @Test
+    fun startWipesThePassword() {
+        val bytes = passwordText.encodeToByteArray()
+        OpaqueClient.startLogin(Password(bytes)).close()
+
+        assertTrue(bytes.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun charArrayPasswordMatchesStringPassword() {
+        val text = "pässwörd-€-😀-ok"
+        assertContentEquals(text.encodeToByteArray(), Password.of(text.toCharArray()).unwrap())
+
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server, Password.of(text))
+        val login = login(server, passwordFile, Password.of(text.toCharArray()))
+
+        assertTrue(login.client.sessionKey.constantTimeEquals(login.serverKey()))
     }
 
     @Test
     fun sessionKeysDifferPerLogin() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
 
-        val first = clientLogin(serverSetup, passwordFile, password).client.sessionKey.bytes()
-        val second = clientLogin(serverSetup, passwordFile, password).client.sessionKey.bytes()
+        val first = login(server, passwordFile).client.sessionKey
+        val second = login(server, passwordFile).client.sessionKey
 
-        assertFalse(first.contentEquals(second))
+        assertFalse(first.constantTimeEquals(second))
     }
 
     @Test
-    fun wrongPasswordFailsVerification() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
+    fun wrongPasswordFailsAuthentication() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
 
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            clientLogin(serverSetup, passwordFile, "wrong".encodeToByteArray())
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login(server, passwordFile, Password.of("wrong"))
         }
     }
 
     @Test
-    fun unknownAccountFailsVerification() {
-        val serverSetup = OpaqueServerSetup.generate()
-
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            clientLogin(serverSetup, passwordFile = null, password = password)
+    fun unknownAccountFailsAuthentication() {
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login(OpaqueServer.generate(), passwordFile = null)
         }
     }
 
     @Test
-    fun otherServerKeysFailVerification() {
-        val (passwordFile, _) = register(OpaqueServerSetup.generate(), password)
+    fun otherServerKeysFailAuthentication() {
+        val (passwordFile, _) = register(OpaqueServer.generate())
 
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            clientLogin(OpaqueServerSetup.generate(), passwordFile, password)
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login(OpaqueServer.generate(), passwordFile)
         }
     }
 
     @Test
-    fun restoredServerSetupAcceptsExistingRegistrations() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
-        val restored = OpaqueServerSetup.fromBytes(serverSetup.toBytes())
+    fun restoredServerAcceptsExistingRegistrations() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
 
-        val login = clientLogin(restored, passwordFile, password)
-        val server = login.serverState.finish(login.client.credentialFinalization)
+        val login = login(OpaqueServer.restore(server.keys()), passwordFile)
 
-        assertContentEquals(login.client.sessionKey.bytes(), server.sessionKey.bytes())
+        assertTrue(login.client.sessionKey.constantTimeEquals(login.serverKey()))
     }
 
     @Test
     fun matchingIdentitiesAndContextLogIn() {
-        val identity = Identity(
-            client = "alice".encodeToByteArray(),
-            server = "example.com".encodeToByteArray(),
-            context = "app-v1".encodeToByteArray(),
+        val identities = OpaqueIdentities(ClientIdentity.of("alice"), ServerIdentity.of("example.com"))
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server, identities = identities)
+
+        val login = login(
+            server,
+            passwordFile,
+            clientIdentities = identities,
+            clientContext = LoginContext.of("app-v1"),
         )
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password, identity)
 
-        val login = clientLogin(serverSetup, passwordFile, password, identity)
-        val server = login.serverState.finish(login.client.credentialFinalization)
-
-        assertContentEquals(login.client.sessionKey.bytes(), server.sessionKey.bytes())
+        assertTrue(login.client.sessionKey.constantTimeEquals(login.serverKey()))
     }
 
     @Test
-    fun mismatchedIdentitiesFailVerification() {
-        val registered = Identity(client = "alice".encodeToByteArray())
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password, registered)
+    fun mismatchedIdentitiesFailAuthentication() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server, identities = OpaqueIdentities(ClientIdentity.of("alice")))
 
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            clientLogin(serverSetup, passwordFile, password, Identity(client = "bob".encodeToByteArray()))
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login(server, passwordFile, clientIdentities = OpaqueIdentities(ClientIdentity.of("bob")))
         }
     }
 
     @Test
-    fun mismatchedContextFailsVerification() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
+    fun mismatchedContextFailsAuthentication() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
 
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            clientLogin(
-                serverSetup,
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login(
+                server,
                 passwordFile,
-                password,
-                clientSide = Identity(context = "app-v1".encodeToByteArray()),
-                serverSide = Identity(context = "app-v2".encodeToByteArray()),
+                clientContext = LoginContext.of("app-v1"),
+                serverContext = LoginContext.of("app-v2"),
             )
         }
     }
 
     @Test
-    fun tamperedFinalizationFailsVerification() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
-        val login = clientLogin(serverSetup, passwordFile, password)
+    fun tamperedFinalizationFailsAuthentication() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+        val login = login(server, passwordFile)
 
-        val tampered = login.client.credentialFinalization.copyOf()
+        val tampered = login.client.finalization.bytes.copyOf()
         tampered[0] = (tampered[0].toInt() xor 1).toByte()
 
-        assertFailsWith<ExportedOpaqueException.Verification> {
-            login.serverState.finish(tampered)
+        assertFailsWith<OpaqueException.AuthenticationFailed> {
+            login.server.finish(CredentialFinalization(tampered))
         }
     }
 
     @Test
-    fun malformedMessagesFailSerialization() {
-        val serverSetup = OpaqueServerSetup.generate()
+    fun malformedMessagesAreRejected() {
+        val server = OpaqueServer.generate()
         val garbage = byteArrayOf(1, 2, 3)
 
-        assertFailsWith<ExportedOpaqueException.Serialization> {
-            serverSetup.registrationStart(garbage, credentialId)
+        assertFailsWith<OpaqueException.MalformedMessage> {
+            server.startRegistration(RegistrationRequest(garbage), id)
         }
-        assertFailsWith<ExportedOpaqueException.Serialization> {
-            OpaqueServerSetup.fromBytes(garbage)
+        assertFailsWith<OpaqueException.MalformedMessage> {
+            OpaqueServer.restore(ServerKeys(garbage))
         }
-        assertFailsWith<ExportedOpaqueException.Serialization> {
-            clientLoginStart(password).state.finish(garbage, null, null, null)
+        assertFailsWith<OpaqueException.MalformedMessage> {
+            OpaqueClient.startLogin(password()).finish(CredentialResponse(garbage))
         }
     }
 
     @Test
     fun emptyPasswordIsRejected() {
-        assertFailsWith<ExportedOpaqueException.InvalidInput> {
-            clientRegistrationStart(ByteArray(0))
+        assertFailsWith<OpaqueException.InvalidInput> {
+            OpaqueClient.startRegistration(Password(ByteArray(0)))
         }
-        assertFailsWith<ExportedOpaqueException.InvalidInput> {
-            clientLoginStart(ByteArray(0))
+        assertFailsWith<OpaqueException.InvalidInput> {
+            OpaqueClient.startLogin(Password.of(""))
         }
     }
 
     @Test
     fun clientStateIsConsumedEvenWhenFinishFails() {
-        val start = clientRegistrationStart(password)
+        val registration = OpaqueClient.startRegistration(password())
 
-        assertFailsWith<ExportedOpaqueException.Serialization> {
-            start.state.finish(byteArrayOf(0), null, null)
+        assertFailsWith<OpaqueException.MalformedMessage> {
+            registration.finish(RegistrationResponse(byteArrayOf(0)))
         }
-        assertFailsWith<ExportedOpaqueException.InvalidState> {
-            start.state.finish(byteArrayOf(0), null, null)
+        assertFailsWith<OpaqueException.AlreadyUsed> {
+            registration.finish(RegistrationResponse(byteArrayOf(0)))
+        }
+    }
+
+    @Test
+    fun finishAfterCloseFailsAsAlreadyUsed() {
+        val login = OpaqueClient.startLogin(password())
+        login.close()
+
+        assertFailsWith<OpaqueException.AlreadyUsed> {
+            login.finish(CredentialResponse(byteArrayOf(0)))
         }
     }
 
     @Test
     fun derivedKeysAgreeAcrossSidesAndDifferPerPurpose() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
-        val login = clientLogin(serverSetup, passwordFile, password)
-        val server = login.serverState.finish(login.client.credentialFinalization)
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+        val login = login(server, passwordFile)
+        val serverKey = login.serverKey()
 
-        val encryption = "test/encryption".encodeToByteArray()
-        val clientKey = login.client.sessionKey.derive(encryption, 32u)
-        val serverKey = server.sessionKey.derive(encryption, 32u)
-        val otherPurpose = login.client.sessionKey.derive("test/mac".encodeToByteArray(), 32u)
+        val clientKey = login.client.sessionKey.derive("test/encryption", 32)
+        val otherPurpose = login.client.sessionKey.derive("test/mac", 32)
 
-        assertEquals(32u, clientKey.size())
-        assertTrue(clientKey.constantTimeEqualsKey(serverKey))
-        assertFalse(clientKey.constantTimeEqualsKey(otherPurpose))
-        assertFalse(clientKey.bytes().contentEquals(login.client.sessionKey.bytes().copyOf(32)))
+        assertEquals(32, clientKey.size)
+        assertTrue(clientKey.constantTimeEquals(serverKey.derive("test/encryption", 32)))
+        assertFalse(clientKey.constantTimeEquals(otherPurpose))
     }
 
     @Test
     fun deriveRejectsInvalidArguments() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
-        val key = clientLogin(serverSetup, passwordFile, password).client.sessionKey
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+        val key = login(server, passwordFile).client.sessionKey
 
-        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(ByteArray(0), 32u) }
-        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(byteArrayOf(1), 0u) }
-        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(byteArrayOf(1), 16321u) }
+        assertFailsWith<OpaqueException.InvalidInput> { key.derive("", 32) }
+        assertFailsWith<OpaqueException.InvalidInput> { key.derive("x", 0) }
+        assertFailsWith<OpaqueException.InvalidInput> { key.derive("x", -1) }
+        assertFailsWith<OpaqueException.InvalidInput> { key.derive("x", 16321) }
     }
 
     @Test
     fun constantTimeEqualsComparesContents() {
-        val serverSetup = OpaqueServerSetup.generate()
-        val (passwordFile, _) = register(serverSetup, password)
-        val key = clientLogin(serverSetup, passwordFile, password).client.sessionKey
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+        val key = login(server, passwordFile).client.sessionKey
         val bytes = key.bytes()
 
         assertTrue(key.constantTimeEquals(bytes))

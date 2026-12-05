@@ -50,7 +50,7 @@ kotlin {
 
 uniffi {
     generateFromLibrary {
-        packageName = "com.frankegan.opaque_kmp"
+        packageName = "com.frankegan.opaque_kmp.ffi"
     }
 }
 
