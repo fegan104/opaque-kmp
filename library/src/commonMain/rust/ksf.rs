@@ -19,8 +19,7 @@ const MAX_PARALLELISM: u32 = 64;
 /// store which setting an account registered with.
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum KeyStretching {
-    /// Argon2id with 64 MiB, 3 iterations and 4 lanes. The same as `"memory-constrained"`, the
-    /// default of `@serenity-kit/opaque`.
+    /// Argon2id with 64 MiB, 3 iterations and 4 lanes.
     MemoryConstrained,
     /// Argon2id with custom costs. Memory must be at least 19 MiB, memory times iterations at
     /// least 38 MiB, and memory under 2 GiB.
@@ -68,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_constrained_matches_serenity_kit() {
+    fn memory_constrained_uses_64_mib_3_iterations_4_lanes() {
         let argon2 = KeyStretching::MemoryConstrained.argon2().unwrap();
         let params = argon2.params();
         assert_eq!(

@@ -128,10 +128,8 @@ protocol version. Client and server must pass the same one.
 ### Key stretching
 
 The client stretches the password with Argon2id before anything leaves the device. The default,
-`KeyStretching.MemoryConstrained`, uses 64 MiB, 3 iterations and 4 lanes, the same as the
-`"memory-constrained"` default of
-[@serenity-kit/opaque](https://github.com/serenity-kit/opaque). Stronger or weaker settings can
-be passed at registration and login:
+`KeyStretching.MemoryConstrained`, uses 64 MiB, 3 iterations and 4 lanes. Stronger or weaker
+settings can be passed at registration and login:
 
 ```kotlin
 val stretching = KeyStretching.Custom(memoryKiB = 128 * 1024, iterations = 3, parallelism = 4)
@@ -180,7 +178,7 @@ Every operation throws a subclass of the sealed `OpaqueException`:
 | Key stretching | Argon2id, configurable (see above) |
 
 The suite is fixed, since changing it invalidates every registration. Compatibility with other
-OPAQUE implementations using the same suite, such as @serenity-kit/opaque, has not been tested.
+OPAQUE implementations using the same suite has not been tested.
 
 ## Building
 

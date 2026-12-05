@@ -16,8 +16,7 @@ import com.frankegan.opaque_kmp.ffi.KeyStretching as FfiKeyStretching
 sealed class KeyStretching {
 
     /**
-     * Argon2id with 64 MiB of memory, 3 iterations and 4 lanes. The same as `"memory-constrained"`,
-     * the default of `@serenity-kit/opaque`.
+     * Argon2id with 64 MiB of memory, 3 iterations and 4 lanes.
      */
     data object MemoryConstrained : KeyStretching()
 
