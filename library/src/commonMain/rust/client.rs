@@ -7,7 +7,10 @@ use opaque_ke::{
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
+use argon2::Argon2;
+
 use crate::error::ExportedOpaqueError;
+use crate::ksf::KeyStretching;
 use crate::secret::{take_secret, SecretKey};
 use crate::suite::OpaqueSuite;
 
@@ -57,12 +60,14 @@ fn check_password(password: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ExportedOpaqu
     Ok(password)
 }
 
-/// A started handshake and the password it was started with, which `finish` needs again.
+/// A started handshake and the password and key stretching it was started with, which `finish`
+/// needs again.
 /// Keeping it here means the caller passes the password once, and only Rust holds it during the
 /// round trip to the server, in memory that is wiped when the state is finished or dropped.
 struct Pending<S> {
     state: S,
     password: Zeroizing<Vec<u8>>,
+    argon2: Argon2<'static>,
 }
 
 /// Client state between registration start and finish. It can be finished once; any later call,
@@ -98,7 +103,7 @@ impl ClientRegistrationState {
                 client: client_identity.as_deref(),
                 server: server_identity.as_deref(),
             },
-            None,
+            Some(&pending.argon2),
         );
 
         let mut result = pending
@@ -149,7 +154,7 @@ impl ClientLoginState {
                 client: client_identity.as_deref(),
                 server: server_identity.as_deref(),
             },
-            None,
+            Some(&pending.argon2),
         );
 
         let mut result = pending
@@ -165,11 +170,15 @@ impl ClientLoginState {
 }
 
 /// Starts registering a password with the server.
+///
+/// Every login of this account must use the same `key_stretching`.
 #[uniffi::export]
 pub fn client_registration_start(
     password: Vec<u8>,
+    key_stretching: KeyStretching,
 ) -> Result<ClientRegistrationStartOutput, ExportedOpaqueError> {
     let password = check_password(password)?;
+    let argon2 = key_stretching.argon2()?;
     let started = ClientRegistration::<OpaqueSuite>::start(&mut OsRng, &password)?;
 
     Ok(ClientRegistrationStartOutput {
@@ -178,17 +187,20 @@ pub fn client_registration_start(
             inner: Mutex::new(Some(Pending {
                 state: started.state,
                 password,
+                argon2,
             })),
         }),
     })
 }
 
-/// Starts logging in with a password.
+/// Starts logging in with a password, with the `key_stretching` the account registered with.
 #[uniffi::export]
 pub fn client_login_start(
     password: Vec<u8>,
+    key_stretching: KeyStretching,
 ) -> Result<ClientLoginStartOutput, ExportedOpaqueError> {
     let password = check_password(password)?;
+    let argon2 = key_stretching.argon2()?;
     let started = ClientLogin::<OpaqueSuite>::start(&mut OsRng, &password)?;
 
     Ok(ClientLoginStartOutput {
@@ -197,6 +209,7 @@ pub fn client_login_start(
             inner: Mutex::new(Some(Pending {
                 state: started.state,
                 password,
+                argon2,
             })),
         }),
     })

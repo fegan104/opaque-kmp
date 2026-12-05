@@ -274,4 +274,51 @@ class OpaqueTests {
         bytes[bytes.size - 1] = (bytes[bytes.size - 1].toInt() xor 1).toByte()
         assertFalse(key.constantTimeEquals(bytes))
     }
+
+    @Test
+    fun customKeyStretchingLogsIn() {
+        val owaspMinimum = KeyStretching.Custom(memoryKiB = 19 * 1024, iterations = 2, parallelism = 1)
+        val server = OpaqueServer.generate()
+        val registration = OpaqueClient.startRegistration(password(), owaspMinimum)
+        val upload = registration.finish(server.startRegistration(registration.request, id)).upload
+        val passwordFile = server.finishRegistration(upload)
+
+        val login = OpaqueClient.startLogin(password(), owaspMinimum)
+        val serverLogin = server.startLogin(passwordFile, login.request, id)
+        val result = login.finish(serverLogin.response)
+
+        assertTrue(result.sessionKey.constantTimeEquals(serverLogin.finish(result.finalization)))
+    }
+
+    @Test
+    fun mismatchedKeyStretchingFailsAuthentication() {
+        val server = OpaqueServer.generate()
+        val (passwordFile, _) = register(server)
+
+        val login = OpaqueClient.startLogin(
+            password(),
+            KeyStretching.Custom(memoryKiB = 19 * 1024, iterations = 2, parallelism = 1),
+        )
+        val serverLogin = server.startLogin(passwordFile, login.request, id)
+
+        assertFailsWith<OpaqueException.AuthenticationFailed> { login.finish(serverLogin.response) }
+    }
+
+    @Test
+    fun weakKeyStretchingIsRejected() {
+        val weak = listOf(
+            KeyStretching.Custom(memoryKiB = 8 * 1024, iterations = 10, parallelism = 1),
+            KeyStretching.Custom(memoryKiB = 19 * 1024, iterations = 1, parallelism = 1),
+            KeyStretching.Custom(memoryKiB = 64 * 1024, iterations = 0, parallelism = 1),
+            KeyStretching.Custom(memoryKiB = 64 * 1024, iterations = 3, parallelism = 0),
+            KeyStretching.Custom(memoryKiB = -1, iterations = 3, parallelism = 1),
+        )
+        for (setting in weak) {
+            val password = password()
+            assertFailsWith<OpaqueException.InvalidInput>(setting.toString()) {
+                OpaqueClient.startLogin(password, setting)
+            }
+            assertTrue(password.unwrap().all { it == 0.toByte() }, "password wiped on failure")
+        }
+    }
 }

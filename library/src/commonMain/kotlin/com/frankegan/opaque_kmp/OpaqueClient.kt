@@ -21,13 +21,18 @@ object OpaqueClient {
     /**
      * Starts registering [password]. Send [ClientRegistration.request] to the server.
      *
-     * [password] is wiped when this returns.
+     * [password] is wiped when this returns. Every login of this account must use the same
+     * [keyStretching].
      *
-     * @throws OpaqueException.InvalidInput if [password] is empty.
+     * @throws OpaqueException.InvalidInput if [password] is empty or [keyStretching] is too weak
+     *   or invalid.
      */
-    fun startRegistration(password: Password): ClientRegistration =
+    fun startRegistration(
+        password: Password,
+        keyStretching: KeyStretching = KeyStretching.MemoryConstrained,
+    ): ClientRegistration =
         try {
-            val out = opaqueCall { clientRegistrationStart(password.unwrap()) }
+            val out = opaqueCall { clientRegistrationStart(password.unwrap(), keyStretching.toFfi()) }
             ClientRegistration(RegistrationRequest(out.request), out.state)
         } finally {
             password.wipe()
@@ -36,13 +41,18 @@ object OpaqueClient {
     /**
      * Starts logging in with [password]. Send [ClientLogin.request] to the server.
      *
-     * [password] is wiped when this returns.
+     * [password] is wiped when this returns. [keyStretching] must be the one the account
+     * registered with.
      *
-     * @throws OpaqueException.InvalidInput if [password] is empty.
+     * @throws OpaqueException.InvalidInput if [password] is empty or [keyStretching] is too weak
+     *   or invalid.
      */
-    fun startLogin(password: Password): ClientLogin =
+    fun startLogin(
+        password: Password,
+        keyStretching: KeyStretching = KeyStretching.MemoryConstrained,
+    ): ClientLogin =
         try {
-            val out = opaqueCall { clientLoginStart(password.unwrap()) }
+            val out = opaqueCall { clientLoginStart(password.unwrap(), keyStretching.toFfi()) }
             ClientLogin(CredentialRequest(out.credentialRequest), out.state)
         } finally {
             password.wipe()
