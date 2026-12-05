@@ -2,8 +2,10 @@ package com.frankegan.opaque_kmp
 
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class OpaqueTests {
 
@@ -23,7 +25,7 @@ class OpaqueTests {
     ): Pair<ByteArray, ByteArray> {
         val start = clientRegistrationStart(password)
         val response = serverSetup.registrationStart(start.request, credentialId)
-        val finish = start.state.finish(password, response, identity.client, identity.server)
+        val finish = start.state.finish(response, identity.client, identity.server)
         return serverSetup.registrationFinish(finish.upload) to finish.exportKey.bytes()
     }
 
@@ -49,7 +51,6 @@ class OpaqueTests {
             context = serverSide.context,
         )
         val finish = start.state.finish(
-            password = password,
             credentialResponse = serverStart.credentialResponse,
             clientIdentity = clientSide.client,
             serverIdentity = clientSide.server,
@@ -195,7 +196,7 @@ class OpaqueTests {
             OpaqueServerSetup.fromBytes(garbage)
         }
         assertFailsWith<ExportedOpaqueException.Serialization> {
-            clientLoginStart(password).state.finish(password, garbage, null, null, null)
+            clientLoginStart(password).state.finish(garbage, null, null, null)
         }
     }
 
@@ -214,10 +215,52 @@ class OpaqueTests {
         val start = clientRegistrationStart(password)
 
         assertFailsWith<ExportedOpaqueException.Serialization> {
-            start.state.finish(password, byteArrayOf(0), null, null)
+            start.state.finish(byteArrayOf(0), null, null)
         }
         assertFailsWith<ExportedOpaqueException.InvalidState> {
-            start.state.finish(password, byteArrayOf(0), null, null)
+            start.state.finish(byteArrayOf(0), null, null)
         }
+    }
+
+    @Test
+    fun derivedKeysAgreeAcrossSidesAndDifferPerPurpose() {
+        val serverSetup = OpaqueServerSetup.generate()
+        val (passwordFile, _) = register(serverSetup, password)
+        val login = clientLogin(serverSetup, passwordFile, password)
+        val server = login.serverState.finish(login.client.credentialFinalization)
+
+        val encryption = "test/encryption".encodeToByteArray()
+        val clientKey = login.client.sessionKey.derive(encryption, 32u)
+        val serverKey = server.sessionKey.derive(encryption, 32u)
+        val otherPurpose = login.client.sessionKey.derive("test/mac".encodeToByteArray(), 32u)
+
+        assertEquals(32u, clientKey.size())
+        assertTrue(clientKey.constantTimeEqualsKey(serverKey))
+        assertFalse(clientKey.constantTimeEqualsKey(otherPurpose))
+        assertFalse(clientKey.bytes().contentEquals(login.client.sessionKey.bytes().copyOf(32)))
+    }
+
+    @Test
+    fun deriveRejectsInvalidArguments() {
+        val serverSetup = OpaqueServerSetup.generate()
+        val (passwordFile, _) = register(serverSetup, password)
+        val key = clientLogin(serverSetup, passwordFile, password).client.sessionKey
+
+        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(ByteArray(0), 32u) }
+        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(byteArrayOf(1), 0u) }
+        assertFailsWith<ExportedOpaqueException.InvalidInput> { key.derive(byteArrayOf(1), 16321u) }
+    }
+
+    @Test
+    fun constantTimeEqualsComparesContents() {
+        val serverSetup = OpaqueServerSetup.generate()
+        val (passwordFile, _) = register(serverSetup, password)
+        val key = clientLogin(serverSetup, passwordFile, password).client.sessionKey
+        val bytes = key.bytes()
+
+        assertTrue(key.constantTimeEquals(bytes))
+        assertFalse(key.constantTimeEquals(bytes.copyOf(bytes.size - 1)))
+        bytes[bytes.size - 1] = (bytes[bytes.size - 1].toInt() xor 1).toByte()
+        assertFalse(key.constantTimeEquals(bytes))
     }
 }

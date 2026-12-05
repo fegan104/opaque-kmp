@@ -5,9 +5,10 @@ use opaque_ke::{
     ClientRegistrationFinishParameters, CredentialResponse, Identifiers, RegistrationResponse,
 };
 use rand::rngs::OsRng;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::ExportedOpaqueError;
+use crate::secret::{take_secret, SecretKey};
 use crate::suite::OpaqueSuite;
 
 /// The first client registration message and the state needed to finish registration.
@@ -15,7 +16,7 @@ use crate::suite::OpaqueSuite;
 pub struct ClientRegistrationStartOutput {
     /// Registration request to send to the server.
     pub request: Vec<u8>,
-    /// Single-use state; pass it the same password to finish registration.
+    /// Single-use state to finish registration with the server's response.
     pub state: Arc<ClientRegistrationState>,
 }
 
@@ -33,7 +34,7 @@ pub struct ClientRegistrationFinishOutput {
 pub struct ClientLoginStartOutput {
     /// Credential request to send to the server.
     pub credential_request: Vec<u8>,
-    /// Single-use state; pass it the same password to finish login.
+    /// Single-use state to finish login with the server's response.
     pub state: Arc<ClientLoginState>,
 }
 
@@ -48,40 +49,27 @@ pub struct ClientLoginFinishOutput {
     pub export_key: Arc<SecretKey>,
 }
 
-/// A secret key held by Rust and wiped when the object is closed or collected.
-///
-/// Keys are not returned as plain byte arrays so that they don't end up in logs: the Kotlin
-/// records print the contents of their byte arrays in `toString`.
-#[derive(uniffi::Object)]
-pub struct SecretKey(Zeroizing<Vec<u8>>);
-
-#[uniffi::export]
-impl SecretKey {
-    /// Returns a copy of the key bytes. Wipe the copy when no longer needed.
-    pub fn bytes(&self) -> Vec<u8> {
-        self.0.to_vec()
-    }
-}
-
-/// Moves a secret out of a fixed-size array into a [`SecretKey`], then wipes the array.
-pub(crate) fn take_secret(secret: &mut [u8]) -> Arc<SecretKey> {
-    let key = Arc::new(SecretKey(Zeroizing::new(secret.to_vec())));
-    secret.zeroize();
-    key
-}
-
-fn check_password(password: &[u8]) -> Result<(), ExportedOpaqueError> {
+fn check_password(password: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ExportedOpaqueError> {
+    let password = Zeroizing::new(password);
     if password.is_empty() {
         return Err(ExportedOpaqueError::InvalidInput);
     }
-    Ok(())
+    Ok(password)
+}
+
+/// A started handshake and the password it was started with, which `finish` needs again.
+/// Keeping it here means the caller passes the password once, and only Rust holds it during the
+/// round trip to the server, in memory that is wiped when the state is finished or dropped.
+struct Pending<S> {
+    state: S,
+    password: Zeroizing<Vec<u8>>,
 }
 
 /// Client state between registration start and finish. It can be finished once; any later call,
 /// or a call after a failed one, fails with `InvalidState`.
 #[derive(uniffi::Object)]
 pub struct ClientRegistrationState {
-    inner: Mutex<Option<ClientRegistration<OpaqueSuite>>>,
+    inner: Mutex<Option<Pending<ClientRegistration<OpaqueSuite>>>>,
 }
 
 #[uniffi::export]
@@ -91,15 +79,12 @@ impl ClientRegistrationState {
     /// The identities must be the ones used at every later login.
     pub fn finish(
         &self,
-        password: Vec<u8>,
         server_response: Vec<u8>,
         client_identity: Option<Vec<u8>>,
         server_identity: Option<Vec<u8>>,
     ) -> Result<ClientRegistrationFinishOutput, ExportedOpaqueError> {
-        let password = Zeroizing::new(password);
-        check_password(&password)?;
         // Taken before anything can fail, so the state is never reused after an error.
-        let state = self
+        let pending = self
             .inner
             .lock()
             .map_err(|_| ExportedOpaqueError::LockPoisoned)?
@@ -116,7 +101,9 @@ impl ClientRegistrationState {
             None,
         );
 
-        let mut result = state.finish(&mut OsRng, &password, response, params)?;
+        let mut result = pending
+            .state
+            .finish(&mut OsRng, &pending.password, response, params)?;
 
         Ok(ClientRegistrationFinishOutput {
             upload: result.message.serialize().to_vec(),
@@ -129,7 +116,7 @@ impl ClientRegistrationState {
 /// call after a failed one, fails with `InvalidState`.
 #[derive(uniffi::Object)]
 pub struct ClientLoginState {
-    inner: Mutex<Option<ClientLogin<OpaqueSuite>>>,
+    inner: Mutex<Option<Pending<ClientLogin<OpaqueSuite>>>>,
 }
 
 #[uniffi::export]
@@ -141,16 +128,13 @@ impl ClientLoginState {
     /// does not hold this client's registration, fails with `Verification`.
     pub fn finish(
         &self,
-        password: Vec<u8>,
         credential_response: Vec<u8>,
         client_identity: Option<Vec<u8>>,
         server_identity: Option<Vec<u8>>,
         context: Option<Vec<u8>>,
     ) -> Result<ClientLoginFinishOutput, ExportedOpaqueError> {
-        let password = Zeroizing::new(password);
-        check_password(&password)?;
         // Taken before anything can fail, so the state is never reused after an error.
-        let state = self
+        let pending = self
             .inner
             .lock()
             .map_err(|_| ExportedOpaqueError::LockPoisoned)?
@@ -168,7 +152,9 @@ impl ClientLoginState {
             None,
         );
 
-        let mut result = state.finish(&mut OsRng, &password, response, params)?;
+        let mut result = pending
+            .state
+            .finish(&mut OsRng, &pending.password, response, params)?;
 
         Ok(ClientLoginFinishOutput {
             credential_finalization: result.message.serialize().to_vec(),
@@ -183,14 +169,16 @@ impl ClientLoginState {
 pub fn client_registration_start(
     password: Vec<u8>,
 ) -> Result<ClientRegistrationStartOutput, ExportedOpaqueError> {
-    let password = Zeroizing::new(password);
-    check_password(&password)?;
+    let password = check_password(password)?;
     let started = ClientRegistration::<OpaqueSuite>::start(&mut OsRng, &password)?;
 
     Ok(ClientRegistrationStartOutput {
         request: started.message.serialize().to_vec(),
         state: Arc::new(ClientRegistrationState {
-            inner: Mutex::new(Some(started.state)),
+            inner: Mutex::new(Some(Pending {
+                state: started.state,
+                password,
+            })),
         }),
     })
 }
@@ -200,14 +188,16 @@ pub fn client_registration_start(
 pub fn client_login_start(
     password: Vec<u8>,
 ) -> Result<ClientLoginStartOutput, ExportedOpaqueError> {
-    let password = Zeroizing::new(password);
-    check_password(&password)?;
+    let password = check_password(password)?;
     let started = ClientLogin::<OpaqueSuite>::start(&mut OsRng, &password)?;
 
     Ok(ClientLoginStartOutput {
         credential_request: started.message.serialize().to_vec(),
         state: Arc::new(ClientLoginState {
-            inner: Mutex::new(Some(started.state)),
+            inner: Mutex::new(Some(Pending {
+                state: started.state,
+                password,
+            })),
         }),
     })
 }

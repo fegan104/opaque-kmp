@@ -565,9 +565,11 @@ name = "opaquekmp"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "hkdf",
  "opaque-ke",
  "rand",
  "sha2",
+ "subtle",
  "uniffi",
  "voprf",
  "zeroize",

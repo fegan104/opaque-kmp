@@ -1,10 +1,12 @@
 mod client;
 mod error;
+mod secret;
 mod server;
 mod suite;
 
 pub use client::*;
 pub use error::*;
+pub use secret::*;
 pub use server::*;
 pub use suite::*;
 

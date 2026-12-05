@@ -8,7 +8,7 @@ use rand::rngs::OsRng;
 
 use zeroize::Zeroize;
 
-use crate::client::{take_secret, SecretKey};
+use crate::secret::{take_secret, SecretKey};
 use crate::error::ExportedOpaqueError;
 use crate::suite::OpaqueSuite;
 
